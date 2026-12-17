@@ -1,0 +1,551 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Lumberjack Garp - One Piece</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #0d47a1; font-family: Arial, sans-serif; }
+  #game { display: block; width: 100%; height: 100%; touch-action: none; }
+  #hud {
+    position: fixed; top: 0; left: 0; right: 0;
+    display: flex; justify-content: space-between; align-items: center;
+    padding: 12px 16px; pointer-events: none; z-index: 10;
+  }
+  #score {
+    background: rgba(0,0,0,0.6); color: #ffd700; font-size: 22px; font-weight: bold;
+    padding: 6px 14px; border-radius: 12px; border: 2px solid #ffd700;
+  }
+  #timebar-wrap {
+    position: fixed; top: 56px; left: 16px; right: 16px; height: 10px;
+    background: rgba(0,0,0,0.45); border-radius: 6px; overflow: hidden; z-index: 10;
+  }
+  #timebar { height: 100%; width: 100%; background: linear-gradient(90deg, #ffd700, #ff6b00); transition: width 0.1s linear; }
+  #overlay {
+    position: fixed; inset: 0; background: rgba(0,0,0,0.78);
+    display: flex; flex-direction: column; justify-content: center; align-items: center;
+    z-index: 20; color: #fff; text-align: center; padding: 20px;
+  }
+  #overlay h1 { font-size: 28px; color: #ffd700; margin-bottom: 10px; }
+  #overlay p { font-size: 16px; margin-bottom: 8px; line-height: 1.6; }
+  #overlay button {
+    margin-top: 18px; padding: 12px 32px; font-size: 18px; font-weight: bold;
+    background: #ffd700; color: #1a1a2e; border: none; border-radius: 12px; cursor: pointer;
+  }
+  #overlay button:active { transform: scale(0.96); }
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<div id="hud"><div id="score">0</div></div>
+<div id="timebar-wrap"><div id="timebar"></div></div>
+<div id="overlay">
+  <h1>Lumberjack Garp</h1>
+  <p>با مشت چپ یا راست به درخت بزن!</p>
+  <p>مراقب شاخه‌ها باش، اگر سمت شاخه بزنی می‌بازی!</p>
+  <button id="startBtn">شروع بازی</button>
+</div>
+
+<script>
+(function() {
+  const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
+  if (tg) { tg.ready(); tg.expand(); }
+
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  const scoreEl = document.getElementById('score');
+  const timebar = document.getElementById('timebar');
+  const overlay = document.getElementById('overlay');
+  const startBtn = document.getElementById('startBtn');
+
+  let W, H;
+  function resize() { W = canvas.width = window.innerWidth; H = canvas.height = window.innerHeight; }
+  window.addEventListener('resize', resize);
+  resize();
+
+  const STATE = { MENU: 0, PLAYING: 1, OVER: 2 };
+  let state = STATE.MENU;
+  let score = 0;
+  let timeLeft = 3.0, timeMax = 3.0;
+  let branches = [];
+  let swing = 0, swingSide = 0;
+  let shake = 0;
+  let chunks = [], hitFx = [], sparks = [], texts = [];
+  let waveT = 0, cloudT = 0;
+
+  const GROUND_Y = 0.82;
+  const TREE_X = 0.5;
+  const BRANCH_SPACING = 0.18;
+
+  function rand(min, max) { return Math.random() * (max - min) + min; }
+
+  function resetGame() {
+    score = 0; timeMax = 3.0; timeLeft = timeMax;
+    branches = []; swing = 0; swingSide = 0; shake = 0;
+    chunks = []; hitFx = []; sparks = []; texts = [];
+    scoreEl.textContent = '0';
+    timebar.style.width = '100%';
+    generateInitialBranches();
+    state = STATE.PLAYING;
+    overlay.classList.add('hidden');
+  }
+
+  function generateInitialBranches() {
+    branches = [];
+    let y = 0.85;
+    while (y > 0.15) { addBranchAt(y); y -= BRANCH_SPACING; }
+  }
+  function addBranchAt(y) { branches.push({ side: Math.random() < 0.5 ? -1 : 1, y: y }); }
+  function addNewBranch() {
+    let topY = 0.15;
+    for (const b of branches) { if (b.y < topY) topY = b.y; }
+    addBranchAt(topY - BRANCH_SPACING);
+  }
+
+  function chop(side) {
+    if (state !== STATE.PLAYING) return;
+    let lowest = null;
+    for (const b of branches) { if (!lowest || b.y > lowest.y) lowest = b; }
+    if (lowest && lowest.side === side && lowest.y > 0.75) { gameOver(); return; }
+
+    score++;
+    scoreEl.textContent = score;
+    timeLeft = Math.min(timeMax, timeLeft + 0.6);
+    swing = 1; swingSide = side; shake = 14;
+
+    const hitX = W * TREE_X + side * W * 0.055;
+    const hitY = H * GROUND_Y - H * 0.32;
+
+    // wood chunks
+    for (let i = 0; i < 7; i++) {
+      chunks.push({
+        x: hitX, y: hitY,
+        vx: rand(-160, 160) + side * 100,
+        vy: rand(-260, -90),
+        size: rand(5, 11), rot: rand(0, Math.PI * 2), vr: rand(-8, 8), life: 1.2
+      });
+    }
+    // impact ring
+    hitFx.push({ x: hitX, y: hitY, r: 0, maxR: H * 0.14, life: 1 });
+    // sparks
+    for (let i = 0; i < 14; i++) {
+      const a = rand(0, Math.PI * 2);
+      const sp = rand(120, 380);
+      sparks.push({
+        x: hitX, y: hitY,
+        vx: Math.cos(a) * sp, vy: Math.sin(a) * sp,
+        size: rand(2, 5), life: 1, color: Math.random() < 0.5 ? '#ffd700' : '#ffffff'
+      });
+    }
+    // garp punch text
+    texts.push({ x: hitX, y: hitY - H * 0.08, text: 'GARP PUNCH!', life: 1, scale: 0.5 });
+
+    if (lowest) branches.splice(branches.indexOf(lowest), 1);
+    for (const b of branches) { b.y += BRANCH_SPACING; }
+    addNewBranch();
+    timeMax = Math.max(1.2, timeMax - 0.03);
+  }
+
+  function gameOver() {
+    state = STATE.OVER;
+    overlay.classList.remove('hidden');
+    overlay.querySelector('h1').textContent = 'بازی تمام شد!';
+    overlay.querySelector('p').textContent = 'امتیاز تو: ' + score;
+    startBtn.textContent = 'دوباره بازی کن';
+    if (tg && tg.sendData) {
+      try { tg.sendData(JSON.stringify({ action: 'score', score: score })); } catch(e) {}
+    }
+  }
+
+  window.addEventListener('keydown', function(e) {
+    if (e.key === 'ArrowLeft' || e.key === 'a' || e.key === 'A') chop(-1);
+    if (e.key === 'ArrowRight' || e.key === 'd' || e.key === 'D') chop(1);
+  });
+  canvas.addEventListener('pointerdown', function(e) {
+    if (state !== STATE.PLAYING) return;
+    const rect = canvas.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    if (x < W / 2) chop(-1); else chop(1);
+  });
+  startBtn.addEventListener('click', function() { resetGame(); });
+
+  // ---------- Drawing helpers ----------
+  function drawCloud(x, y, r) {
+    ctx.fillStyle = 'rgba(255,255,255,0.9)';
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, Math.PI * 2);
+    ctx.arc(x + r * 0.9, y + r * 0.2, r * 0.8, 0, Math.PI * 2);
+    ctx.arc(x - r * 0.9, y + r * 0.2, r * 0.75, 0, Math.PI * 2);
+    ctx.arc(x + r * 0.3, y - r * 0.5, r * 0.7, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  function drawBackground() {
+    const groundY = H * GROUND_Y;
+    const sky = ctx.createLinearGradient(0, 0, 0, groundY);
+    sky.addColorStop(0, '#1e88e5');
+    sky.addColorStop(0.55, '#64b5f6');
+    sky.addColorStop(1, '#e3f2fd');
+    ctx.fillStyle = sky;
+    ctx.fillRect(0, 0, W, groundY);
+
+    // sun
+    const sunX = W * 0.82, sunY = H * 0.13, sunR = H * 0.055;
+    ctx.fillStyle = 'rgba(255,245,157,0.35)';
+    ctx.beginPath(); ctx.arc(sunX, sunY, sunR * 1.7, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#fff59d';
+    ctx.beginPath(); ctx.arc(sunX, sunY, sunR, 0, Math.PI * 2); ctx.fill();
+
+    // clouds drifting
+    const cOff = (cloudT * 12) % (W + 200);
+    drawCloud((W * 0.18 + cOff) % (W + 200) - 100, H * 0.16, H * 0.045);
+    drawCloud((W * 0.62 + cOff * 0.7) % (W + 200) - 100, H * 0.10, H * 0.035);
+    drawCloud((W * 0.40 + cOff * 1.2) % (W + 200) - 100, H * 0.22, H * 0.03);
+
+    // distant island
+    ctx.fillStyle = '#2e7d32';
+    ctx.beginPath();
+    ctx.moveTo(W * 0.05, groundY - H * 0.14);
+    ctx.quadraticCurveTo(W * 0.12, groundY - H * 0.22, W * 0.2, groundY - H * 0.14);
+    ctx.fill();
+
+    // sea
+    const seaY = groundY - H * 0.15;
+    const sea = ctx.createLinearGradient(0, seaY, 0, groundY);
+    sea.addColorStop(0, '#1e88e5');
+    sea.addColorStop(1, '#0d47a1');
+    ctx.fillStyle = sea;
+    ctx.fillRect(0, seaY, W, H * 0.15);
+
+    // waves
+    ctx.strokeStyle = 'rgba(255,255,255,0.45)';
+    ctx.lineWidth = 2;
+    for (let row = 0; row < 3; row++) {
+      const wy = seaY + H * 0.03 + row * H * 0.035;
+      ctx.beginPath();
+      for (let x = 0; x <= W; x += 12) {
+        const yy = wy + Math.sin((x * 0.03) + waveT * 2 + row) * 4;
+        if (x === 0) ctx.moveTo(x, yy); else ctx.lineTo(x, yy);
+      }
+      ctx.stroke();
+    }
+
+    // pirate ship on sea
+    drawShip(W * 0.18, seaY + H * 0.02, H * 0.06);
+
+    // ground
+    const g = ctx.createLinearGradient(0, groundY, 0, H);
+    g.addColorStop(0, '#8d6e63');
+    g.addColorStop(1, '#5d4037');
+    ctx.fillStyle = g;
+    ctx.fillRect(0, groundY, W, H - groundY);
+    // grass strip
+    ctx.fillStyle = '#4caf50';
+    ctx.fillRect(0, groundY - H * 0.012, W, H * 0.02);
+  }
+
+  function drawShip(x, y, s) {
+    ctx.save();
+    ctx.translate(x, y);
+    // hull
+    ctx.fillStyle = '#6d4c41';
+    ctx.beginPath();
+    ctx.moveTo(-s * 0.9, 0);
+    ctx.lineTo(s * 0.9, 0);
+    ctx.lineTo(s * 0.65, s * 0.35);
+    ctx.lineTo(-s * 0.65, s * 0.35);
+    ctx.closePath(); ctx.fill();
+    // mast
+    ctx.fillStyle = '#4e342e';
+    ctx.fillRect(-s * 0.04, -s * 1.1, s * 0.08, s * 1.1);
+    // sail
+    ctx.fillStyle = '#f5f5f5';
+    ctx.beginPath();
+    ctx.moveTo(0, -s * 1.0);
+    ctx.quadraticCurveTo(s * 0.55, -s * 0.6, 0, -s * 0.25);
+    ctx.closePath(); ctx.fill();
+    // jolly roger
+    ctx.fillStyle = '#212121';
+    ctx.beginPath(); ctx.arc(0, -s * 0.62, s * 0.11, 0, Math.PI * 2); ctx.fill();
+    ctx.fillRect(-s * 0.09, -s * 0.55, s * 0.18, s * 0.05);
+    ctx.restore();
+  }
+
+  function drawTree() {
+    const groundY = H * GROUND_Y;
+    const treeX = W * TREE_X;
+    const trunkW = W * 0.075;
+    const trunkTop = groundY - H * 0.62;
+
+    // trunk
+    const tg = ctx.createLinearGradient(treeX - trunkW / 2, 0, treeX + trunkW / 2, 0);
+    tg.addColorStop(0, '#5d4037');
+    tg.addColorStop(0.5, '#8d6e63');
+    tg.addColorStop(1, '#4e342e');
+    ctx.fillStyle = tg;
+    ctx.beginPath();
+    ctx.moveTo(treeX - trunkW / 2, groundY);
+    ctx.lineTo(treeX - trunkW / 2 + 4, trunkTop);
+    ctx.lineTo(treeX + trunkW / 2 - 4, trunkTop);
+    ctx.lineTo(treeX + trunkW / 2, groundY);
+    ctx.closePath(); ctx.fill();
+
+    // bark lines
+    ctx.strokeStyle = 'rgba(62,39,35,0.5)';
+    ctx.lineWidth = 2;
+    for (let i = 0; i < 6; i++) {
+      const yy = trunkTop + (groundY - trunkTop) * (i / 6) + 10;
+      ctx.beginPath();
+      ctx.moveTo(treeX - trunkW * 0.3, yy);
+      ctx.lineTo(treeX + trunkW * 0.1, yy + 6);
+      ctx.stroke();
+    }
+
+    // top foliage
+    ctx.fillStyle = '#2e7d32';
+    ctx.beginPath(); ctx.arc(treeX, trunkTop - H * 0.02, W * 0.08, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#388e3c';
+    ctx.beginPath(); ctx.arc(treeX - W * 0.05, trunkTop, W * 0.06, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(treeX + W * 0.05, trunkTop, W * 0.06, 0, Math.PI * 2); ctx.fill();
+
+    // branches
+    for (const b of branches) {
+      const by = groundY - (b.y * (groundY - trunkTop)) - H * 0.02;
+      const len = W * 0.11;
+      const bx = treeX + b.side * (trunkW / 2);
+      ctx.strokeStyle = '#6d4c41';
+      ctx.lineWidth = W * 0.018;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(bx, by);
+      ctx.lineTo(bx + b.side * len, by - H * 0.02);
+      ctx.stroke();
+      // leaves
+      ctx.fillStyle = '#43a047';
+      ctx.beginPath();
+      ctx.arc(bx + b.side * len, by - H * 0.025, W * 0.035, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#66bb6a';
+      ctx.beginPath();
+      ctx.arc(bx + b.side * len * 0.8, by - H * 0.045, W * 0.025, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  function drawGarp() {
+    const groundY = H * GROUND_Y;
+    const gx = W * 0.5;
+    const gy = groundY;
+    const s = H * 0.13;
+
+    ctx.save();
+    ctx.translate(gx, gy);
+
+    // cape (white marine coat)
+    ctx.fillStyle = '#f5f5f5';
+    ctx.beginPath();
+    ctx.moveTo(-s * 0.75, -s * 1.7);
+    ctx.quadraticCurveTo(-s * 1.05, -s * 0.9, -s * 0.85, -s * 0.1);
+    ctx.lineTo(s * 0.85, -s * 0.1);
+    ctx.quadraticCurveTo(s * 1.05, -s * 0.9, s * 0.75, -s * 1.7);
+    ctx.closePath(); ctx.fill();
+    // MARINE text on cape
+    ctx.fillStyle = '#1e88e5';
+    ctx.font = 'bold ' + Math.round(s * 0.28) + 'px Arial';
+    ctx.textAlign = 'center';
+    ctx.fillText('MARINE', 0, -s * 0.55);
+
+    // legs
+    ctx.fillStyle = '#263238';
+    ctx.fillRect(-s * 0.35, -s * 0.7, s * 0.28, s * 0.7);
+    ctx.fillRect(s * 0.07, -s * 0.7, s * 0.28, s * 0.7);
+    // shoes
+    ctx.fillStyle = '#212121';
+    ctx.fillRect(-s * 0.4, -s * 0.08, s * 0.35, s * 0.12);
+    ctx.fillRect(s * 0.05, -s * 0.08, s * 0.35, s * 0.12);
+
+    // torso (blue shirt)
+    ctx.fillStyle = '#1565c0';
+    ctx.fillRect(-s * 0.5, -s * 1.65, s * 1.0, s * 1.0);
+
+    // chest scar / muscle lines
+    ctx.strokeStyle = 'rgba(255,255,255,0.35)';
+    ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(0, -s * 1.55); ctx.lineTo(0, -s * 0.85); ctx.stroke();
+
+    // head
+    ctx.fillStyle = '#f1c27d';
+    ctx.beginPath(); ctx.arc(0, -s * 1.95, s * 0.38, 0, Math.PI * 2); ctx.fill();
+    // white hair
+    ctx.fillStyle = '#eeeeee';
+    ctx.beginPath();
+    ctx.arc(0, -s * 2.15, s * 0.42, Math.PI, Math.PI * 2);
+    ctx.fill();
+    ctx.beginPath(); ctx.arc(-s * 0.32, -s * 2.0, s * 0.18, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(s * 0.32, -s * 2.0, s * 0.18, 0, Math.PI * 2); ctx.fill();
+    // white beard
+    ctx.fillStyle = '#f5f5f5';
+    ctx.beginPath();
+    ctx.arc(0, -s * 1.75, s * 0.3, 0, Math.PI);
+    ctx.fill();
+    // eyes
+    ctx.fillStyle = '#212121';
+    ctx.beginPath(); ctx.arc(-s * 0.14, -s * 1.98, s * 0.05, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(s * 0.14, -s * 1.98, s * 0.05, 0, Math.PI * 2); ctx.fill();
+    // eyebrows
+    ctx.strokeStyle = '#eeeeee';
+    ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.moveTo(-s * 0.24, -s * 2.08); ctx.lineTo(-s * 0.06, -s * 2.04); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(s * 0.24, -s * 2.08); ctx.lineTo(s * 0.06, -s * 2.04); ctx.stroke();
+
+    // arms with punch animation
+    const punchExt = swing > 0 ? Math.sin(swing * Math.PI) : 0;
+    const dir = swingSide || 1;
+    // left arm
+    ctx.strokeStyle = '#f1c27d';
+    ctx.lineWidth = s * 0.22;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(-s * 0.5, -s * 1.5);
+    ctx.lineTo(-s * 0.85, -s * 1.2);
+    ctx.stroke();
+    // right arm (punching)
+    const armX = s * 0.5 + dir * punchExt * s * 1.1;
+    const armY = -s * 1.5 + punchExt * s * 0.1;
+    ctx.beginPath();
+    ctx.moveTo(s * 0.5, -s * 1.5);
+    ctx.lineTo(armX, armY);
+    ctx.stroke();
+    // fist
+    ctx.fillStyle = '#f1c27d';
+    ctx.beginPath();
+    ctx.arc(armX, armY, s * 0.18 + punchExt * s * 0.06, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.restore();
+  }
+
+  function drawEffects() {
+    // impact rings
+    for (const f of hitFx) {
+      ctx.strokeStyle = 'rgba(255,215,0,' + f.life + ')';
+      ctx.lineWidth = 6 * f.life;
+      ctx.beginPath();
+      ctx.arc(f.x, f.y, f.r, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.strokeStyle = 'rgba(255,255,255,' + (f.life * 0.8) + ')';
+      ctx.lineWidth = 3 * f.life;
+      ctx.beginPath();
+      ctx.arc(f.x, f.y, f.r * 0.7, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+    // sparks
+    for (const s of sparks) {
+      ctx.fillStyle = s.color;
+      ctx.globalAlpha = s.life;
+      ctx.beginPath();
+      ctx.arc(s.x, s.y, s.size, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.globalAlpha = 1;
+    }
+    // wood chunks
+    for (const c of chunks) {
+      ctx.save();
+      ctx.translate(c.x, c.y);
+      ctx.rotate(c.rot);
+      ctx.fillStyle = '#8d6e63';
+      ctx.fillRect(-c.size, -c.size * 0.6, c.size * 2, c.size * 1.2);
+      ctx.fillStyle = '#5d4037';
+      ctx.fillRect(-c.size, -c.size * 0.6, c.size * 0.4, c.size * 1.2);
+      ctx.restore();
+    }
+    // punch text
+    for (const t of texts) {
+      ctx.save();
+      ctx.globalAlpha = t.life;
+      ctx.translate(t.x, t.y);
+      ctx.scale(t.scale, t.scale);
+      ctx.font = 'bold 22px Arial';
+      ctx.textAlign = 'center';
+      ctx.fillStyle = '#ffd700';
+      ctx.strokeStyle = '#000';
+      ctx.lineWidth = 4;
+      ctx.strokeText(t.text, 0, 0);
+      ctx.fillText(t.text, 0, 0);
+      ctx.restore();
+    }
+  }
+
+  function update(dt) {
+    waveT += dt;
+    cloudT += dt;
+
+    if (state === STATE.PLAYING) {
+      timeLeft -= dt;
+      timebar.style.width = Math.max(0, (timeLeft / timeMax) * 100) + '%';
+      if (timeLeft <= 0) gameOver();
+    }
+
+    if (swing > 0) swing = Math.max(0, swing - dt * 5);
+    if (shake > 0) shake = Math.max(0, shake - dt * 40);
+
+    // update effects
+    for (let i = hitFx.length - 1; i >= 0; i--) {
+      const f = hitFx[i];
+      f.r += dt * f.maxR * 4;
+      f.life -= dt * 2.5;
+      if (f.life <= 0) hitFx.splice(i, 1);
+    }
+    for (let i = sparks.length - 1; i >= 0; i--) {
+      const s = sparks[i];
+      s.x += s.vx * dt; s.y += s.vy * dt;
+      s.vy += 600 * dt;
+      s.life -= dt * 2;
+      if (s.life <= 0) sparks.splice(i, 1);
+    }
+    for (let i = chunks.length - 1; i >= 0; i--) {
+      const c = chunks[i];
+      c.x += c.vx * dt; c.y += c.vy * dt;
+      c.vy += 900 * dt;
+      c.rot += c.vr * dt;
+      c.life -= dt * 0.7;
+      if (c.life <= 0) chunks.splice(i, 1);
+    }
+    for (let i = texts.length - 1; i >= 0; i--) {
+      const t = texts[i];
+      t.y -= dt * 60;
+      t.scale += dt * 1.5;
+      t.life -= dt * 1.5;
+      if (t.life <= 0) texts.splice(i, 1);
+    }
+  }
+
+  function render() {
+    ctx.save();
+    if (shake > 0) {
+      ctx.translate(rand(-shake, shake), rand(-shake, shake));
+    }
+    drawBackground();
+    drawTree();
+    drawGarp();
+    drawEffects();
+    ctx.restore();
+  }
+
+  let last = 0;
+  function loop(ts) {
+    if (!last) last = ts;
+    const dt = Math.min(0.05, (ts - last) / 1000);
+    last = ts;
+    update(dt);
+    render();
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
